@@ -1,0 +1,27 @@
+from app.strategies.base import BaseStrategy
+from app.strategies.bollinger_rsi import BollingerRsiStrategy
+from app.strategies.ema_rsi import EmaRsiStrategy
+
+_STRATEGIES: dict[str, type[BaseStrategy]] = {
+    EmaRsiStrategy.name: EmaRsiStrategy,
+    BollingerRsiStrategy.name: BollingerRsiStrategy,
+}
+
+
+def get_strategy(name: str) -> BaseStrategy:
+    cls = _STRATEGIES.get(name)
+    if cls is None:
+        available = ", ".join(_STRATEGIES.keys())
+        raise ValueError(f"Estratégia '{name}' não encontrada. Disponíveis: {available}")
+    return cls()
+
+
+def list_strategies() -> list[dict[str, str]]:
+    return [
+        {
+            "name": cls.name,
+            "title": cls.title,
+            "description": cls.description,
+        }
+        for cls in _STRATEGIES.values()
+    ]
