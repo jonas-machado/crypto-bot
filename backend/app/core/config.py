@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     binance_api_key: str = Field(default="")
     binance_api_secret: str = Field(default="")
 
+    # Integração interna de alertas com o Sininho da Cripta
+    cripta_notify_url: str = Field(default="")
+    cryptobot_internal_secret: str = Field(default="")
+
     @computed_field  # type: ignore[prop-decorator]
     @property
     def resolved_database_url(self) -> str:

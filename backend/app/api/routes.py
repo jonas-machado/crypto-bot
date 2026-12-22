@@ -14,6 +14,7 @@ from app.services.backtester import run_backtest
 from app.services.bot_runner import BotRunner
 from app.services.exchange import VALID_TIMEFRAMES, BinanceMarketService
 from app.services.indicators import compute_indicators, extract_latest_snapshot
+from app.services.notifier import notify_cripta
 from app.services.paper_trader import PaperTraderService
 from app.services.valuation import analyze_batch, analyze_company, compute_quantitative_ranking
 from app.strategies.registry import get_strategy, list_strategies
@@ -276,6 +277,14 @@ async def manual_buy(request: Request, db: AsyncSession = Depends(get_db)) -> di
     )
     if pos is None:
         raise HTTPException(status_code=400, detail="Saldo insuficiente para abrir posição.")
+    quote = cfg.symbol.split("/")[-1] if "/" in cfg.symbol else "USDT"
+    await notify_cripta(
+        title=f"CryptoBot • COMPRA MANUAL {cfg.symbol}",
+        message=(
+            f"Entrada simulada a {price:.4f} {quote} • "
+            f"Stop Loss {float(pos.stop_loss_price):.4f} {quote}."
+        ),
+    )
     return {"position": _serialize_position(pos, price)}
 
 
@@ -301,10 +310,20 @@ async def manual_sell(request: Request, db: AsyncSession = Depends(get_db)) -> d
         indicators=snapshot,
         reason="MANUAL_SELL",
     )
+    pnl_val = float(trade.realized_pnl_brl or 0.0)
+    quote = cfg.symbol.split("/")[-1] if "/" in cfg.symbol else "USDT"
+    sign = "+" if pnl_val >= 0 else ""
+    await notify_cripta(
+        title=f"CryptoBot • VENDA MANUAL {cfg.symbol}",
+        message=(
+            f"Saída simulada a {float(trade.price):.4f} {quote} • "
+            f"P&L {sign}{pnl_val:.2f} {quote}."
+        ),
+    )
     return {
         "trade_id": trade.id,
         "exit_price": round(float(trade.price), 4),
-        "realized_pnl_brl": round(float(trade.realized_pnl_brl or 0.0), 2),
+        "realized_pnl_brl": round(pnl_val, 2),
     }
 
 

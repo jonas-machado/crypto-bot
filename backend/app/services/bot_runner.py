@@ -7,6 +7,7 @@ from app.core.logging import get_logger
 from app.db.session import AsyncSessionLocal
 from app.services.exchange import BinanceMarketService
 from app.services.indicators import compute_indicators, extract_latest_snapshot
+from app.services.notifier import notify_cripta
 from app.services.paper_trader import (
     PaperTraderService,
     PositionState,
@@ -173,7 +174,7 @@ class BotRunner:
                 await session.commit()
 
                 if decision.should_exit:
-                    await PaperTraderService.close_position(
+                    trade = await PaperTraderService.close_position(
                         session=session,
                         config=cfg,
                         position=open_pos,
@@ -187,6 +188,16 @@ class BotRunner:
                         "reason": f"Regra de risco acionada: {decision.reason}",
                         "confidence": 1.0,
                     }
+                    pnl = float(trade.realized_pnl_brl or 0.0)
+                    quote = symbol.split("/")[-1] if "/" in symbol else "USDT"
+                    sign = "+" if pnl >= 0 else ""
+                    await notify_cripta(
+                        title=f"CryptoBot • VENDA {symbol} ({decision.reason})",
+                        message=(
+                            f"Posição encerrada a {live_price:.4f} {quote} • "
+                            f"P&L {sign}{pnl:.2f} {quote}."
+                        ),
+                    )
                 else:
                     signal = strategy.evaluate(closed_df, has_open_position=True)
                     self.last_signal = {
@@ -195,7 +206,7 @@ class BotRunner:
                         "confidence": signal.confidence,
                     }
                     if signal.action == SignalAction.SELL:
-                        await PaperTraderService.close_position(
+                        trade = await PaperTraderService.close_position(
                             session=session,
                             config=cfg,
                             position=open_pos,
@@ -204,6 +215,16 @@ class BotRunner:
                             reason=f"SIGNAL_SELL: {signal.reason[:48]}",
                         )
                         action_taken = "SELL (SIGNAL)"
+                        pnl = float(trade.realized_pnl_brl or 0.0)
+                        quote = symbol.split("/")[-1] if "/" in symbol else "USDT"
+                        sign = "+" if pnl >= 0 else ""
+                        await notify_cripta(
+                            title=f"CryptoBot • VENDA {symbol} (Sinal)",
+                            message=(
+                                f"Saída a {live_price:.4f} {quote} • "
+                                f"P&L {sign}{pnl:.2f} {quote} ({cfg.strategy})."
+                            ),
+                        )
             else:
                 signal = strategy.evaluate(closed_df, has_open_position=False)
                 self.last_signal = {
@@ -221,6 +242,14 @@ class BotRunner:
                     )
                     if created is not None:
                         action_taken = "BUY (SIGNAL)"
+                        quote = symbol.split("/")[-1] if "/" in symbol else "USDT"
+                        await notify_cripta(
+                            title=f"CryptoBot • COMPRA {symbol}",
+                            message=(
+                                f"Entrada a {live_price:.4f} {quote} ({cfg.strategy}) • "
+                                f"Stop Loss em {float(created.stop_loss_price):.4f} {quote}."
+                            ),
+                        )
 
             await PaperTraderService.record_equity_snapshot(
                 session=session,
