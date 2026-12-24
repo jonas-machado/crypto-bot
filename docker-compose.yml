@@ -37,6 +37,7 @@ services:
       - ./alembic:/app/alembic
       - ./tests:/app/tests
       - ./logs:/app/logs
+      - ./models:/app/models
     depends_on:
       postgres:
         condition: service_healthy

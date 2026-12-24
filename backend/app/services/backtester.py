@@ -31,6 +31,8 @@ def run_backtest(
 
     strategy = get_strategy(strategy_name)
     enriched = compute_indicators(df)
+    if df.attrs:
+        enriched.attrs.update(df.attrs)
     risk = RiskConfig(
         stop_loss_pct=stop_loss_pct,
         take_profit_pct=take_profit_pct,

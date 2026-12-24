@@ -30,3 +30,27 @@ class BacktestRequest(BaseModel):
     trailing_activation_pct: float = Field(default=2.0, ge=0.0, le=100.0)
     fee_rate: float = Field(default=0.001, ge=0.0, le=0.05)
     slippage_rate: float = Field(default=0.0005, ge=0.0, le=0.05)
+
+
+class OptimizeRequest(BaseModel):
+    symbol: str = Field(default="SOL/USDT")
+    timeframe: str = Field(default="15m")
+    strategy: str = Field(default="ema_rsi")
+    candles: int = Field(default=1000, ge=240, le=3000)
+    n_trials: int = Field(default=30, ge=10, le=80)
+    initial_balance_brl: float = Field(default=10000.0, gt=100.0)
+    trade_amount_brl: float = Field(default=1000.0, gt=10.0)
+    fee_rate: float = Field(default=0.001, ge=0.0, le=0.05)
+    slippage_rate: float = Field(default=0.0005, ge=0.0, le=0.05)
+
+
+class TrainMlRequest(BaseModel):
+    symbol: str = Field(default="SOL/USDT")
+    timeframe: str = Field(default="15m")
+    candles: int = Field(default=1200, ge=300, le=3000)
+    horizon: int = Field(default=12, ge=3, le=60)
+    take_profit_pct: float = Field(default=2.0, gt=0.2, le=30.0)
+    stop_loss_pct: float = Field(default=1.5, gt=0.2, le=30.0)
+    buy_threshold: float = Field(default=0.58, ge=0.45, le=0.85)
+    initial_balance_brl: float = Field(default=10000.0, gt=100.0)
+    trade_amount_brl: float = Field(default=1000.0, gt=10.0)

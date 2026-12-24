@@ -136,6 +136,8 @@ class BotRunner:
 
             # Evita look-ahead bias usando candles fechados para o sinal da estratégia
             closed_df = enriched.iloc[:-1] if len(enriched) > 60 else enriched
+            closed_df.attrs["symbol"] = symbol
+            closed_df.attrs["timeframe"] = timeframe
             strategy = get_strategy(cfg.strategy)
             open_pos = await PaperTraderService.get_open_position(session, symbol)
 

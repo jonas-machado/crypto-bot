@@ -12,6 +12,8 @@ build/
 
 # Logs e segredos locais
 logs/
+models/
+*.joblib
 *.log
 *.jsonl
 .env

@@ -1,3 +1,4 @@
+import asyncio
 import math
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
@@ -9,12 +10,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.db.models import BotConfig, BotEvent, EquitySnapshot, Position, Trade
 from app.db.session import get_db
-from app.schemas.trading import BacktestRequest, BotConfigUpdate, WalletResetRequest
+from app.schemas.trading import (
+    BacktestRequest,
+    BotConfigUpdate,
+    OptimizeRequest,
+    TrainMlRequest,
+    WalletResetRequest,
+)
 from app.services.backtester import run_backtest
 from app.services.bot_runner import BotRunner
 from app.services.exchange import VALID_TIMEFRAMES, BinanceMarketService
 from app.services.indicators import compute_indicators, extract_latest_snapshot
+from app.services.ml_trainer import HAS_LIGHTGBM, list_trained_models, train_ml_model
 from app.services.notifier import notify_cripta
+from app.services.optimizer import run_walk_forward_optimization
 from app.services.paper_trader import PaperTraderService
 from app.services.valuation import analyze_batch, analyze_company, compute_quantitative_ranking
 from app.strategies.registry import get_strategy, list_strategies
@@ -503,7 +512,10 @@ async def execute_backtest(
             timeframe=payload.timeframe,
             total_candles=payload.candles,
         )
-        result = run_backtest(
+        df.attrs["symbol"] = payload.symbol.upper()
+        df.attrs["timeframe"] = payload.timeframe
+        result = await asyncio.to_thread(
+            run_backtest,
             df=df,
             strategy_name=payload.strategy,
             initial_balance_brl=payload.initial_balance_brl,
@@ -522,6 +534,94 @@ async def execute_backtest(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Erro ao executar backtest: {exc}") from exc
+
+
+@router.get("/ai/models")
+async def get_ai_models() -> dict[str, Any]:
+    """Lista todos os modelos de Machine Learning salvos em disco."""
+    models = await asyncio.to_thread(list_trained_models)
+    return {
+        "has_lightgbm": HAS_LIGHTGBM,
+        "engine": "LightGBM" if HAS_LIGHTGBM else "HistGradientBoosting",
+        "models": models,
+    }
+
+
+@router.post("/ai/optimize")
+async def execute_walk_forward_optimization(
+    payload: OptimizeRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Degrau 1: Otimização Quantitativa com Optuna + validação Walk-Forward (70/30)."""
+    market = _get_market(request)
+    symbol = payload.symbol.upper()
+    if payload.timeframe not in VALID_TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {payload.timeframe}")
+
+    try:
+        df = await market.fetch_historical_ohlcv_df(
+            symbol=symbol,
+            timeframe=payload.timeframe,
+            total_candles=payload.candles,
+        )
+        result = await asyncio.to_thread(
+            run_walk_forward_optimization,
+            df=df,
+            strategy_name=payload.strategy,
+            n_trials=payload.n_trials,
+            initial_balance_brl=payload.initial_balance_brl,
+            trade_amount_brl=payload.trade_amount_brl,
+            fee_rate=payload.fee_rate,
+            slippage_rate=payload.slippage_rate,
+        )
+        result["symbol"] = symbol
+        result["timeframe"] = payload.timeframe
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Erro ao executar otimização Optuna: {exc}"
+        ) from exc
+
+
+@router.post("/ai/train")
+async def execute_ml_training(
+    payload: TrainMlRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Degrau 2: Treina classificador LightGBM com Triple-Barrier e embargo temporal."""
+    market = _get_market(request)
+    symbol = payload.symbol.upper()
+    if payload.timeframe not in VALID_TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {payload.timeframe}")
+
+    try:
+        df = await market.fetch_historical_ohlcv_df(
+            symbol=symbol,
+            timeframe=payload.timeframe,
+            total_candles=payload.candles,
+        )
+        result = await asyncio.to_thread(
+            train_ml_model,
+            df=df,
+            symbol=symbol,
+            timeframe=payload.timeframe,
+            horizon=payload.horizon,
+            take_profit_pct=payload.take_profit_pct,
+            stop_loss_pct=payload.stop_loss_pct,
+            buy_threshold=payload.buy_threshold,
+            initial_balance_brl=payload.initial_balance_brl,
+            trade_amount_brl=payload.trade_amount_brl,
+            save_model=True,
+        )
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Erro ao treinar modelo de IA: {exc}"
+        ) from exc
 
 
 @router.get("/valuation/ranking")
