@@ -103,3 +103,6 @@ def test_ml_trainer_and_live_strategy_roundtrip(tmp_path, monkeypatch) -> None:
     signal = strat.evaluate(df, has_open_position=False)
     assert signal.action in {SignalAction.BUY, SignalAction.HOLD}
     assert 0.0 <= signal.confidence <= 1.0
+
+    assert ml_trainer.delete_trained_model(models[0]["model_path"]) is True
+    assert ml_trainer.list_trained_models() == []

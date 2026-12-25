@@ -483,7 +483,19 @@ def list_trained_models() -> list[dict[str, Any]]:
             bundle = joblib.load(f)
             meta = bundle.get("metadata")
             if isinstance(meta, dict):
-                out.append(meta)
+                out.append({**meta, "model_path": f.name})
         except Exception:
             continue
     return out
+
+
+def delete_trained_model(model_file: str) -> bool:
+    """Remove com segurança um arquivo de modelo salvo em MODELS_DIR."""
+    safe_name = Path(model_file).name
+    if not safe_name.startswith("ml_") or not safe_name.endswith(".joblib"):
+        raise ValueError("Nome de modelo inválido.")
+    target = MODELS_DIR / safe_name
+    if not target.exists():
+        return False
+    target.unlink()
+    return True

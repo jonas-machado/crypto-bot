@@ -21,7 +21,12 @@ from app.services.backtester import run_backtest
 from app.services.bot_runner import BotRunner
 from app.services.exchange import VALID_TIMEFRAMES, BinanceMarketService
 from app.services.indicators import compute_indicators, extract_latest_snapshot
-from app.services.ml_trainer import HAS_LIGHTGBM, list_trained_models, train_ml_model
+from app.services.ml_trainer import (
+    HAS_LIGHTGBM,
+    delete_trained_model,
+    list_trained_models,
+    train_ml_model,
+)
 from app.services.notifier import notify_cripta
 from app.services.optimizer import run_walk_forward_optimization
 from app.services.paper_trader import PaperTraderService
@@ -545,6 +550,18 @@ async def get_ai_models() -> dict[str, Any]:
         "engine": "LightGBM" if HAS_LIGHTGBM else "HistGradientBoosting",
         "models": models,
     }
+
+
+@router.delete("/ai/models/{model_file}")
+async def remove_ai_model(model_file: str) -> dict[str, Any]:
+    """Remove um modelo de IA salvo em disco."""
+    try:
+        deleted = await asyncio.to_thread(delete_trained_model, model_file)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Modelo não encontrado.")
+    return {"deleted": True, "model_file": model_file}
 
 
 @router.post("/ai/optimize")
