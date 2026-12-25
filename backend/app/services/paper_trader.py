@@ -42,6 +42,31 @@ class ExitDecision:
     updated_trailing_stop_price: float | None = None
 
 
+def resolve_effective_risk_pcts(
+    stop_loss_pct: float,
+    trailing_stop_pct: float | None,
+    atr_pct: float | None,
+    use_atr_stops: bool = False,
+    atr_sl_mult: float = 2.0,
+    atr_trailing_mult: float = 1.5,
+) -> tuple[float, float | None]:
+    """
+    Calcula Stop Loss e Trailing Stop efetivos (%):
+    - Se `use_atr_stops=True` e `atr_pct` válido, adapta à volatilidade atual da moeda
+      com limites de segurança (SL: 0.8%–12%, Trailing: 0.6%–10%).
+    - Caso contrário, mantém os percentuais fixos configurados.
+    """
+    if use_atr_stops and atr_pct is not None and atr_pct > 0:
+        eff_sl = round(min(12.0, max(0.8, atr_pct * atr_sl_mult)), 2)
+        eff_trailing = (
+            round(min(10.0, max(0.6, atr_pct * atr_trailing_mult)), 2)
+            if atr_trailing_mult > 0
+            else None
+        )
+        return eff_sl, eff_trailing
+    return stop_loss_pct, trailing_stop_pct
+
+
 def evaluate_exit_rules(
     pos: PositionState,
     current_price: float,
@@ -233,7 +258,17 @@ class PaperTraderService:
         fee_brl = target_spend - cost_brl
         quantity = cost_brl / exec_price
 
-        stop_loss_price = exec_price * (1.0 - config.stop_loss_pct / 100.0)
+        atr_pct_val = indicators.get("atr_pct") if isinstance(indicators, dict) else None
+        eff_sl_pct, _ = resolve_effective_risk_pcts(
+            stop_loss_pct=config.stop_loss_pct,
+            trailing_stop_pct=config.trailing_stop_pct,
+            atr_pct=float(atr_pct_val) if atr_pct_val is not None else None,
+            use_atr_stops=bool(getattr(config, "use_atr_stops", False)),
+            atr_sl_mult=float(getattr(config, "atr_sl_mult", 2.0)),
+            atr_trailing_mult=float(getattr(config, "atr_trailing_mult", 1.5)),
+        )
+
+        stop_loss_price = exec_price * (1.0 - eff_sl_pct / 100.0)
         take_profit_price = (
             exec_price * (1.0 + config.take_profit_pct / 100.0)
             if config.take_profit_pct is not None and config.take_profit_pct > 0

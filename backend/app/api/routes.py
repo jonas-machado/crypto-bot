@@ -26,10 +26,12 @@ from app.services.ml_trainer import (
     delete_trained_model,
     list_trained_models,
     train_ml_model,
+    update_model_thresholds,
 )
 from app.services.notifier import notify_cripta
 from app.services.optimizer import run_walk_forward_optimization
 from app.services.paper_trader import PaperTraderService
+from app.services.regime import detect_market_regime
 from app.services.valuation import analyze_batch, analyze_company, compute_quantitative_ranking
 from app.strategies.registry import get_strategy, list_strategies
 
@@ -57,6 +59,9 @@ def _serialize_config(cfg: BotConfig) -> dict[str, Any]:
         "take_profit_pct": cfg.take_profit_pct,
         "trailing_stop_pct": cfg.trailing_stop_pct,
         "trailing_activation_pct": cfg.trailing_activation_pct,
+        "use_atr_stops": bool(getattr(cfg, "use_atr_stops", False)),
+        "atr_sl_mult": float(getattr(cfg, "atr_sl_mult", 2.0)),
+        "atr_trailing_mult": float(getattr(cfg, "atr_trailing_mult", 1.5)),
         "fee_rate": cfg.fee_rate,
         "slippage_rate": cfg.slippage_rate,
         "poll_interval_seconds": cfg.poll_interval_seconds,
@@ -188,6 +193,7 @@ async def get_status(
         "last_price": round(current_price, 4) if current_price is not None else None,
         "last_signal": runner.last_signal,
         "indicators": runner.last_indicators,
+        "regime": runner.last_regime,
         "config": _serialize_config(cfg),
         "portfolio": {
             "initial_balance_brl": round(initial, 2),
@@ -221,11 +227,23 @@ async def update_config(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    ml_buy_th = updates.pop("ml_buy_threshold", None)
+    ml_sell_th = updates.pop("ml_sell_threshold", None)
+
     for field_name, value in updates.items():
         if field_name in {"take_profit_pct", "trailing_stop_pct"} and value == 0:
             setattr(cfg, field_name, None)
         else:
             setattr(cfg, field_name, value)
+
+    if ml_buy_th is not None and ml_sell_th is not None:
+        await asyncio.to_thread(
+            update_model_thresholds,
+            cfg.symbol,
+            cfg.timeframe,
+            float(ml_buy_th),
+            float(ml_sell_th),
+        )
 
     await PaperTraderService.record_event(
         db,
@@ -378,6 +396,7 @@ async def get_candles(
     if sym == cfg.symbol and not enriched.empty:
         runner.last_price = float(enriched.iloc[-1]["close"])
         runner.last_indicators = snapshot
+        runner.last_regime = detect_market_regime(enriched)
 
     candles_out = []
     ema9_out = []
@@ -529,6 +548,9 @@ async def execute_backtest(
             take_profit_pct=payload.take_profit_pct if payload.take_profit_pct else None,
             trailing_stop_pct=payload.trailing_stop_pct if payload.trailing_stop_pct else None,
             trailing_activation_pct=payload.trailing_activation_pct,
+            use_atr_stops=payload.use_atr_stops,
+            atr_sl_mult=payload.atr_sl_mult,
+            atr_trailing_mult=payload.atr_trailing_mult,
             fee_rate=payload.fee_rate,
             slippage_rate=payload.slippage_rate,
         )
@@ -590,6 +612,8 @@ async def execute_walk_forward_optimization(
             trade_amount_brl=payload.trade_amount_brl,
             fee_rate=payload.fee_rate,
             slippage_rate=payload.slippage_rate,
+            symbol=symbol,
+            timeframe=payload.timeframe,
         )
         result["symbol"] = symbol
         result["timeframe"] = payload.timeframe

@@ -13,7 +13,9 @@ from app.services.paper_trader import (
     PositionState,
     RiskConfig,
     evaluate_exit_rules,
+    resolve_effective_risk_pcts,
 )
+from app.services.regime import detect_market_regime
 from app.strategies.base import SignalAction
 from app.strategies.registry import get_strategy
 
@@ -30,6 +32,7 @@ class BotRunner:
         self.last_run_at: datetime | None = None
         self.last_signal: dict[str, Any] | None = None
         self.last_indicators: dict[str, Any] = {}
+        self.last_regime: dict[str, Any] | None = None
         self.last_price: float | None = None
         self.last_error: str | None = None
 
@@ -138,16 +141,26 @@ class BotRunner:
             closed_df = enriched.iloc[:-1] if len(enriched) > 60 else enriched
             closed_df.attrs["symbol"] = symbol
             closed_df.attrs["timeframe"] = timeframe
+            self.last_regime = detect_market_regime(closed_df)
             strategy = get_strategy(cfg.strategy)
             open_pos = await PaperTraderService.get_open_position(session, symbol)
 
             action_taken = "NONE"
 
             if open_pos is not None:
-                risk = RiskConfig(
+                atr_val = snapshot.get("atr_pct")
+                eff_sl, eff_trailing = resolve_effective_risk_pcts(
                     stop_loss_pct=cfg.stop_loss_pct,
-                    take_profit_pct=cfg.take_profit_pct,
                     trailing_stop_pct=cfg.trailing_stop_pct,
+                    atr_pct=float(atr_val) if atr_val is not None else None,
+                    use_atr_stops=bool(getattr(cfg, "use_atr_stops", False)),
+                    atr_sl_mult=float(getattr(cfg, "atr_sl_mult", 2.0)),
+                    atr_trailing_mult=float(getattr(cfg, "atr_trailing_mult", 1.5)),
+                )
+                risk = RiskConfig(
+                    stop_loss_pct=eff_sl,
+                    take_profit_pct=cfg.take_profit_pct,
+                    trailing_stop_pct=eff_trailing,
                     trailing_activation_pct=cfg.trailing_activation_pct,
                     fee_rate=cfg.fee_rate,
                     slippage_rate=cfg.slippage_rate,

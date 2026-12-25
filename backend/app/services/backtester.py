@@ -5,7 +5,12 @@ import numpy as np
 import pandas as pd
 
 from app.services.indicators import compute_indicators
-from app.services.paper_trader import PositionState, RiskConfig, evaluate_exit_rules
+from app.services.paper_trader import (
+    PositionState,
+    RiskConfig,
+    evaluate_exit_rules,
+    resolve_effective_risk_pcts,
+)
 from app.strategies.base import SignalAction
 from app.strategies.registry import get_strategy
 
@@ -19,6 +24,9 @@ def run_backtest(
     take_profit_pct: float | None = 6.0,
     trailing_stop_pct: float | None = 2.5,
     trailing_activation_pct: float = 2.0,
+    use_atr_stops: bool = False,
+    atr_sl_mult: float = 2.0,
+    atr_trailing_mult: float = 1.5,
     fee_rate: float = 0.001,
     slippage_rate: float = 0.0005,
 ) -> dict[str, Any]:
@@ -66,13 +74,39 @@ def run_backtest(
         close_price = float(row["close"])
         high_price = float(row["high"])
         low_price = float(row["low"])
+        atr_raw = row.get("atr_14")
+        atr_pct = (
+            (float(atr_raw) / close_price) * 100.0
+            if atr_raw is not None and not math.isnan(float(atr_raw)) and close_price > 0
+            else None
+        )
+        eff_sl, eff_trailing = resolve_effective_risk_pcts(
+            stop_loss_pct=stop_loss_pct,
+            trailing_stop_pct=trailing_stop_pct,
+            atr_pct=atr_pct,
+            use_atr_stops=use_atr_stops,
+            atr_sl_mult=atr_sl_mult,
+            atr_trailing_mult=atr_trailing_mult,
+        )
+        step_risk = (
+            RiskConfig(
+                stop_loss_pct=eff_sl,
+                take_profit_pct=take_profit_pct,
+                trailing_stop_pct=eff_trailing,
+                trailing_activation_pct=trailing_activation_pct,
+                fee_rate=fee_rate,
+                slippage_rate=slippage_rate,
+            )
+            if use_atr_stops
+            else risk
+        )
 
         # 1. Se há posição aberta, verifica SL / Trailing / TP primeiro
         if position is not None:
             decision = evaluate_exit_rules(
                 pos=position,
                 current_price=close_price,
-                risk=risk,
+                risk=step_risk,
                 candle_high=high_price,
                 candle_low=low_price,
             )
@@ -147,7 +181,7 @@ def run_backtest(
                 position = PositionState(
                     entry_price=exec_price,
                     highest_price=exec_price,
-                    stop_loss_price=exec_price * (1.0 - stop_loss_pct / 100.0),
+                    stop_loss_price=exec_price * (1.0 - eff_sl / 100.0),
                     take_profit_price=tp_price,
                 )
 

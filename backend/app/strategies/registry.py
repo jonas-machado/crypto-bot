@@ -1,9 +1,11 @@
+from app.strategies.adaptive_regime import AdaptiveRegimeStrategy
 from app.strategies.base import BaseStrategy
 from app.strategies.bollinger_rsi import BollingerRsiStrategy
 from app.strategies.ema_rsi import EmaRsiStrategy
 from app.strategies.ml_lgbm import MlLgbmStrategy
 
 _STRATEGIES: dict[str, type[BaseStrategy]] = {
+    AdaptiveRegimeStrategy.name: AdaptiveRegimeStrategy,
     EmaRsiStrategy.name: EmaRsiStrategy,
     BollingerRsiStrategy.name: BollingerRsiStrategy,
     MlLgbmStrategy.name: MlLgbmStrategy,

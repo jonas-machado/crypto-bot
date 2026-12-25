@@ -10,7 +10,12 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import accuracy_score, precision_score, roc_auc_score
 
 from app.services.indicators import compute_indicators
-from app.services.paper_trader import PositionState, RiskConfig, evaluate_exit_rules
+from app.services.paper_trader import (
+    PositionState,
+    RiskConfig,
+    evaluate_exit_rules,
+    resolve_effective_risk_pcts,
+)
 
 try:
     from lightgbm import LGBMClassifier
@@ -152,7 +157,7 @@ def build_triple_barrier_labels(
     return pd.Series(labels, index=df.index, name="target")
 
 
-def _simulate_ml_oos_backtest(
+def simulate_ml_backtest(
     val_df: pd.DataFrame,
     probs: np.ndarray,
     buy_threshold: float,
@@ -160,22 +165,24 @@ def _simulate_ml_oos_backtest(
     initial_balance_brl: float,
     trade_amount_brl: float,
     stop_loss_pct: float,
-    take_profit_pct: float,
+    take_profit_pct: float | None,
     trailing_stop_pct: float | None,
+    trailing_activation_pct: float | None = None,
+    use_atr_stops: bool = False,
+    atr_sl_mult: float = 2.0,
+    atr_trailing_mult: float = 1.5,
     fee_rate: float = 0.001,
     slippage_rate: float = 0.0005,
 ) -> dict[str, Any]:
-    """Simula paper trading nos candles de validação Out-of-Sample usando as probs da IA."""
-    risk = RiskConfig(
-        stop_loss_pct=stop_loss_pct,
-        take_profit_pct=take_profit_pct,
-        trailing_stop_pct=trailing_stop_pct,
-        trailing_activation_pct=max(1.0, take_profit_pct * 0.45),
-        fee_rate=fee_rate,
-        slippage_rate=slippage_rate,
+    """Simula paper trading realista nos candles usando as probabilidades da IA + ATR opcional."""
+    act_pct = (
+        trailing_activation_pct
+        if trailing_activation_pct is not None
+        else max(1.0, (take_profit_pct or 3.0) * 0.45)
     )
 
     cash = float(initial_balance_brl)
+    total_fees = 0.0
     position: PositionState | None = None
     pos_qty = 0.0
     pos_cost = 0.0
@@ -192,6 +199,28 @@ def _simulate_ml_oos_backtest(
         close_p = float(row["close"])
         high_p = float(row["high"])
         low_p = float(row["low"])
+        atr_raw = row.get("atr_14")
+        atr_pct = (
+            (float(atr_raw) / close_p) * 100.0
+            if atr_raw is not None and not math.isnan(float(atr_raw)) and close_p > 0
+            else None
+        )
+        eff_sl, eff_trailing = resolve_effective_risk_pcts(
+            stop_loss_pct=stop_loss_pct,
+            trailing_stop_pct=trailing_stop_pct,
+            atr_pct=atr_pct,
+            use_atr_stops=use_atr_stops,
+            atr_sl_mult=atr_sl_mult,
+            atr_trailing_mult=atr_trailing_mult,
+        )
+        risk = RiskConfig(
+            stop_loss_pct=eff_sl,
+            take_profit_pct=take_profit_pct,
+            trailing_stop_pct=eff_trailing,
+            trailing_activation_pct=act_pct,
+            fee_rate=fee_rate,
+            slippage_rate=slippage_rate,
+        )
 
         if position is not None:
             decision = evaluate_exit_rules(
@@ -221,6 +250,7 @@ def _simulate_ml_oos_backtest(
                 net = gross - exit_fee
                 pnl = net - (pos_cost + pos_entry_fee)
                 cash += net
+                total_fees += exit_fee
                 trades.append({"pnl_brl": round(pnl, 2), "reason": exit_reason})
                 position = None
                 pos_qty = 0.0
@@ -236,11 +266,17 @@ def _simulate_ml_oos_backtest(
             pos_cost = cost
             pos_entry_fee = entry_fee
             cash -= spend
+            total_fees += entry_fee
+            tp_price = (
+                exec_p * (1.0 + take_profit_pct / 100.0)
+                if take_profit_pct is not None and take_profit_pct > 0
+                else None
+            )
             position = PositionState(
                 entry_price=exec_p,
                 highest_price=exec_p,
-                stop_loss_price=exec_p * (1.0 - stop_loss_pct / 100.0),
-                take_profit_price=exec_p * (1.0 + take_profit_pct / 100.0),
+                stop_loss_price=exec_p * (1.0 - eff_sl / 100.0),
+                take_profit_price=tp_price,
             )
 
         equity = cash + (pos_qty * close_p if position is not None else 0.0)
@@ -250,7 +286,17 @@ def _simulate_ml_oos_backtest(
     total_ret = ((final_eq - initial_balance_brl) / initial_balance_brl) * 100.0
     bh_ret = ((last_price - first_price) / first_price) * 100.0 if first_price > 0 else 0.0
     wins = [t for t in trades if t["pnl_brl"] > 0]
+    losses = [t for t in trades if t["pnl_brl"] <= 0]
     win_rate = (len(wins) / len(trades)) * 100.0 if trades else 0.0
+
+    gross_profit = sum(t["pnl_brl"] for t in wins)
+    gross_loss = abs(sum(t["pnl_brl"] for t in losses))
+    if gross_loss > 0:
+        profit_factor = round(gross_profit / gross_loss, 2)
+    elif gross_profit > 0:
+        profit_factor = 99.99
+    else:
+        profit_factor = 0.0
 
     eq_arr = np.array(equity_vals, dtype=float)
     if len(eq_arr) > 0:
@@ -260,13 +306,30 @@ def _simulate_ml_oos_backtest(
     else:
         max_dd = 0.0
 
+    if len(eq_arr) > 2:
+        rets = np.diff(eq_arr) / eq_arr[:-1]
+        std = float(np.std(rets))
+        sharpe = (float(np.mean(rets)) / std) * math.sqrt(len(rets)) if std > 1e-12 else 0.0
+    else:
+        sharpe = 0.0
+
+    p_start = val_df.iloc[0]["timestamp"]
+    p_end = val_df.iloc[-1]["timestamp"]
+
     return {
+        "period_start": p_start.isoformat() if hasattr(p_start, "isoformat") else str(p_start),
+        "period_end": p_end.isoformat() if hasattr(p_end, "isoformat") else str(p_end),
+        "candles_analyzed": len(val_df),
         "final_equity_brl": round(final_eq, 2),
+        "net_profit_brl": round(final_eq - initial_balance_brl, 2),
         "total_return_pct": round(total_ret, 2),
         "buy_and_hold_return_pct": round(bh_ret, 2),
         "total_trades": len(trades),
         "win_rate_pct": round(win_rate, 2),
+        "profit_factor": profit_factor,
         "max_drawdown_pct": round(max_dd, 2),
+        "sharpe_ratio": round(sharpe, 2),
+        "total_fees_brl": round(total_fees, 2),
     }
 
 
@@ -387,7 +450,7 @@ def train_ml_model(
     )[:8]
 
     sell_threshold = max(0.25, round(buy_threshold - 0.18, 2))
-    oos_bt = _simulate_ml_oos_backtest(
+    oos_bt = simulate_ml_backtest(
         val_df=df_val,
         probs=val_probs,
         buy_threshold=buy_threshold,
@@ -498,4 +561,25 @@ def delete_trained_model(model_file: str) -> bool:
     if not target.exists():
         return False
     target.unlink()
+    return True
+
+
+def update_model_thresholds(
+    symbol: str,
+    timeframe: str,
+    buy_threshold: float,
+    sell_threshold: float,
+) -> bool:
+    """Atualiza os limiares de compra/venda no arquivo .joblib do modelo otimizado pelo Optuna."""
+    target = _model_filename(symbol, timeframe)
+    if not target.exists():
+        return False
+    bundle = joblib.load(target)
+    meta = bundle.get("metadata")
+    if not isinstance(meta, dict):
+        return False
+    meta["buy_threshold"] = round(float(buy_threshold), 3)
+    meta["sell_threshold"] = round(float(sell_threshold), 3)
+    bundle["metadata"] = meta
+    joblib.dump(bundle, target)
     return True
