@@ -1,4 +1,5 @@
 import asyncio
+import html
 import math
 import re
 import time
@@ -23,6 +24,10 @@ TESOURO_CSV_URL = (
     "df56aa42-484a-4a59-8184-7676580c81e3/resource/"
     "796d2059-14e9-44e3-80c9-2d9e30b405c1/download/precotaxatesourodireto.csv"
 )
+
+_FII_CACHE_TTL = 3600  # 1 hora
+_fii_table_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
+FUNDAMENTUS_FII_URL = "https://www.fundamentus.com.br/fii_resultado.php"
 
 B3_TICKER_RE = re.compile(r"^[A-Z]{4}\d{1,2}[A-Z]?$")
 
@@ -379,14 +384,49 @@ def _fetch_valuation_sync(
         earnings_cagr_5y = _compute_earnings_cagr(tkr, info)
 
         sector_fallback = "FII / Fundo" if display_ticker.endswith("11") else "N/D"
-        sector_val = info.get("sector") or sector_fallback
-        industry_val = info.get("industry") or "N/D"
-        is_financial, is_utility = _detect_sector_flags(sector_val, industry_val)
+        fii_info = _get_fii_info_sync(display_ticker) if market == "B3" else None
+        is_fii = fii_info is not None
+
+        if fii_info:
+            # Para FIIs da B3, o VP/Cota e P/VP oficiais (CVM via Fundamentus) são muito mais
+            # completos e confiáveis que o Yahoo Finance (que frequentemente devolve bookValue=None).
+            if fii_info.get("vp_cota") and fii_info["vp_cota"] > 0:
+                bvps = fii_info["vp_cota"]
+                pb = round(price / bvps, 2) if price > 0 else fii_info.get("p_vp")
+            elif fii_info.get("p_vp") and fii_info["p_vp"] > 0:
+                pb = fii_info["p_vp"]
+                if price > 0:
+                    bvps = round(price / pb, 2)
+
+            if dy_pct is None and fii_info.get("dy_pct") is not None:
+                dy_pct = fii_info["dy_pct"]
+            if dps_12m is None and dy_pct is not None and price > 0:
+                dps_12m = round(price * (dy_pct / 100.0), 4)
+
+            # Atualiza o objeto fii com P/VP ao vivo baseado na cotação atual
+            fii_payload = {
+                **fii_info,
+                "p_vp": pb,
+                "vp_cota": bvps,
+                "vp_upside_pct": _margin_of_safety(bvps, price),
+            }
+            sector_val = fii_info.get("segment") or "FII / Fundo"
+            industry_val = "Fundo Imobiliário (FII)"
+        else:
+            fii_payload = None
+            sector_val = info.get("sector") or sector_fallback
+            industry_val = info.get("industry") or "N/D"
+
+        is_financial, is_utility = (
+            (False, False) if is_fii else _detect_sector_flags(sector_val, industry_val)
+        )
 
         base = {
             "ticker": display_ticker,
             "yf_symbol": yf_symbol,
             "market": market,
+            "is_fii": is_fii,
+            "fii": fii_payload,
             "name": info.get("longName") or info.get("shortName") or display_ticker,
             "sector": sector_val,
             "industry": industry_val,
@@ -394,7 +434,8 @@ def _fetch_valuation_sync(
             "is_utility_sector": is_utility,
             "currency": info.get("currency") or ("BRL" if market == "B3" else "USD"),
             "price": price,
-            "market_cap": _num(info.get("marketCap"), 0),
+            "market_cap": _num(info.get("marketCap"), 0)
+            or (fii_info.get("market_cap") if fii_info else None),
             "week_52_low": _num(info.get("fiftyTwoWeekLow"), 2),
             "week_52_high": _num(info.get("fiftyTwoWeekHigh"), 2),
             "beta": _num(info.get("beta"), 2),
@@ -426,8 +467,10 @@ def _fetch_valuation_sync(
 
     m = base["multiples"]
     price = base["price"]
+    is_fii = bool(base.get("is_fii"))
+    fii_data = base.get("fii") or {}
 
-    bazin_dps = m["dps_5y_avg"] or m["dps_12m"]
+    bazin_dps = (m["dps_12m"] or m["dps_5y_avg"]) if is_fii else (m["dps_5y_avg"] or m["dps_12m"])
     bazin_price = (
         round(bazin_dps / (desired_dy_pct / 100.0), 2)
         if bazin_dps and bazin_dps > 0 and desired_dy_pct > 0
@@ -435,89 +478,174 @@ def _fetch_valuation_sync(
     )
 
     graham_price = (
-        round(math.sqrt(22.5 * m["eps"] * m["bvps"]), 2)
-        if m["eps"] and m["eps"] > 0 and m["bvps"] and m["bvps"] > 0
-        else None
+        None
+        if is_fii
+        else (
+            round(math.sqrt(22.5 * m["eps"] * m["bvps"]), 2)
+            if m["eps"] and m["eps"] > 0 and m["bvps"] and m["bvps"] > 0
+            else None
+        )
     )
 
-    dcf_price = _compute_dcf_per_share(
-        m["fcf_per_share"],
-        growth_pct=dcf_growth_pct,
-        discount_pct=dcf_discount_pct,
+    dcf_price = (
+        None
+        if is_fii
+        else _compute_dcf_per_share(
+            m["fcf_per_share"],
+            growth_pct=dcf_growth_pct,
+            discount_pct=dcf_discount_pct,
+        )
     )
 
-    checklist = [
-        {
-            "key": "roe",
-            "label": "Rentabilidade (ROE >= 12%)",
-            "value": f"{m['roe_pct']}%" if m["roe_pct"] is not None else "N/D",
-            "passed": bool(m["roe_pct"] is not None and m["roe_pct"] >= 12.0),
-            "available": m["roe_pct"] is not None,
-        },
-        {
-            "key": "margin",
-            "label": "Margem Líquida (>= 10%)",
-            "value": f"{m['profit_margin_pct']}%" if m["profit_margin_pct"] is not None else "N/D",
-            "passed": bool(m["profit_margin_pct"] is not None and m["profit_margin_pct"] >= 10.0),
-            "available": m["profit_margin_pct"] is not None,
-        },
-        {
-            "key": "debt",
-            "label": "Dívida Líq./EBITDA (<= 3.0x)",
-            "value": (
-                "Exceção Setor"
-                if base["is_financial_sector"]
-                else (f"{m['net_debt_ebitda']}x" if m["net_debt_ebitda"] is not None else "N/D")
-            ),
-            "passed": bool(
-                base["is_financial_sector"]
-                or (
-                    m["net_debt_ebitda"] is not None
-                    and m["net_debt_ebitda"] <= (5.0 if base["is_utility_sector"] else 3.0)
-                )
-            ),
-            "available": base["is_financial_sector"] or m["net_debt_ebitda"] is not None,
-        },
-        {
-            "key": "pe",
-            "label": "P/L Atrativo (3 <= P/L <= 15)",
-            "value": f"{m['pe']}x" if m["pe"] is not None else "N/D",
-            "passed": bool(m["pe"] is not None and 3.0 <= m["pe"] <= 15.0),
-            "available": m["pe"] is not None,
-        },
-        {
-            "key": "pb",
-            "label": "P/VP Saudável (<= 2.5x)",
-            "value": f"{m['pb']}x" if m["pb"] is not None else "N/D",
-            "passed": bool(m["pb"] is not None and 0 < m["pb"] <= 2.5),
-            "available": m["pb"] is not None,
-        },
-        {
-            "key": "dy",
-            "label": "Dividend Yield (> 6%)",
-            "value": f"{m['dy_pct']}%" if m["dy_pct"] is not None else "N/D",
-            "passed": bool(m["dy_pct"] is not None and m["dy_pct"] > 6.0),
-            "available": m["dy_pct"] is not None,
-        },
-        {
-            "key": "cagr",
-            "label": "CAGR Lucros Positivo",
-            "value": (
-                f"{m['earnings_cagr_5y_pct']}%"
-                if m["earnings_cagr_5y_pct"] is not None
-                else "N/D"
-            ),
-            "passed": bool(
-                m["earnings_cagr_5y_pct"] is not None and m["earnings_cagr_5y_pct"] > 0
-            ),
-            "available": m["earnings_cagr_5y_pct"] is not None,
-        },
-    ]
+    if is_fii:
+        liq = fii_data.get("daily_liquidity")
+        mcap = fii_data.get("market_cap") or base.get("market_cap")
+        vac = fii_data.get("vacancy_pct")
+        props = fii_data.get("properties_count")
+        ffo = fii_data.get("ffo_yield_pct")
+        is_paper_fii = props == 0
 
-    evaluated = [c for c in checklist if c["available"]]
-    passed_count = sum(1 for c in evaluated if c["passed"])
-    ward_score = round((passed_count / len(evaluated)) * 100) if evaluated else 0
-    mgd = _evaluate_mgd(m, base["is_financial_sector"], base["is_utility_sector"])
+        def _fmt_brl_compact(v: float | None) -> str:
+            if v is None:
+                return "N/D"
+            if v >= 1e9:
+                return f"R$ {v / 1e9:.2f} Bi"
+            if v >= 1e6:
+                return f"R$ {v / 1e6:.1f} Mi"
+            if v >= 1e3:
+                return f"R$ {v / 1e3:.0f} mil"
+            return f"R$ {v:.0f}"
+
+        checklist = [
+            {
+                "key": "pvp",
+                "label": "P/VP Atrativo (0.70x a 1.05x)",
+                "value": f"{m['pb']:.2f}x" if m["pb"] is not None else "N/D",
+                "passed": bool(m["pb"] is not None and 0.70 <= m["pb"] <= 1.05),
+                "available": m["pb"] is not None,
+            },
+            {
+                "key": "dy",
+                "label": "Dividend Yield (>= 8% isento IR)",
+                "value": f"{m['dy_pct']}%" if m["dy_pct"] is not None else "N/D",
+                "passed": bool(m["dy_pct"] is not None and m["dy_pct"] >= 8.0),
+                "available": m["dy_pct"] is not None,
+            },
+            {
+                "key": "liquidity",
+                "label": "Liquidez Diária (>= R$ 1 Mi)",
+                "value": _fmt_brl_compact(liq),
+                "passed": bool(liq is not None and liq >= 1_000_000),
+                "available": liq is not None,
+            },
+            {
+                "key": "vacancy",
+                "label": "Vacância Média (<= 10%)",
+                "value": (
+                    "Papel / CRI"
+                    if is_paper_fii
+                    else (f"{vac}%" if vac is not None else "N/D")
+                ),
+                "passed": bool(is_paper_fii or (vac is not None and vac <= 10.0)),
+                "available": is_paper_fii or vac is not None,
+            },
+            {
+                "key": "mcap",
+                "label": "Valor de Mercado (>= R$ 500 Mi)",
+                "value": _fmt_brl_compact(mcap),
+                "passed": bool(mcap is not None and mcap >= 500_000_000),
+                "available": mcap is not None,
+            },
+            {
+                "key": "ffo",
+                "label": "FFO Yield (>= 7%)",
+                "value": f"{ffo}%" if ffo is not None else "N/D",
+                "passed": bool(ffo is not None and ffo >= 7.0),
+                "available": ffo is not None,
+            },
+        ]
+        evaluated = [c for c in checklist if c["available"]]
+        passed_count = sum(1 for c in evaluated if c["passed"])
+        ward_score = round((passed_count / len(evaluated)) * 100) if evaluated else 0
+        mgd = None
+    else:
+        checklist = [
+            {
+                "key": "roe",
+                "label": "Rentabilidade (ROE >= 12%)",
+                "value": f"{m['roe_pct']}%" if m["roe_pct"] is not None else "N/D",
+                "passed": bool(m["roe_pct"] is not None and m["roe_pct"] >= 12.0),
+                "available": m["roe_pct"] is not None,
+            },
+            {
+                "key": "margin",
+                "label": "Margem Líquida (>= 10%)",
+                "value": (
+                    f"{m['profit_margin_pct']}%" if m["profit_margin_pct"] is not None else "N/D"
+                ),
+                "passed": bool(
+                    m["profit_margin_pct"] is not None and m["profit_margin_pct"] >= 10.0
+                ),
+                "available": m["profit_margin_pct"] is not None,
+            },
+            {
+                "key": "debt",
+                "label": "Dívida Líq./EBITDA (<= 3.0x)",
+                "value": (
+                    "Exceção Setor"
+                    if base["is_financial_sector"]
+                    else (
+                        f"{m['net_debt_ebitda']}x" if m["net_debt_ebitda"] is not None else "N/D"
+                    )
+                ),
+                "passed": bool(
+                    base["is_financial_sector"]
+                    or (
+                        m["net_debt_ebitda"] is not None
+                        and m["net_debt_ebitda"] <= (5.0 if base["is_utility_sector"] else 3.0)
+                    )
+                ),
+                "available": base["is_financial_sector"] or m["net_debt_ebitda"] is not None,
+            },
+            {
+                "key": "pe",
+                "label": "P/L Atrativo (3 <= P/L <= 15)",
+                "value": f"{m['pe']}x" if m["pe"] is not None else "N/D",
+                "passed": bool(m["pe"] is not None and 3.0 <= m["pe"] <= 15.0),
+                "available": m["pe"] is not None,
+            },
+            {
+                "key": "pb",
+                "label": "P/VP Saudável (<= 2.5x)",
+                "value": f"{m['pb']}x" if m["pb"] is not None else "N/D",
+                "passed": bool(m["pb"] is not None and 0 < m["pb"] <= 2.5),
+                "available": m["pb"] is not None,
+            },
+            {
+                "key": "dy",
+                "label": "Dividend Yield (> 6%)",
+                "value": f"{m['dy_pct']}%" if m["dy_pct"] is not None else "N/D",
+                "passed": bool(m["dy_pct"] is not None and m["dy_pct"] > 6.0),
+                "available": m["dy_pct"] is not None,
+            },
+            {
+                "key": "cagr",
+                "label": "CAGR Lucros Positivo",
+                "value": (
+                    f"{m['earnings_cagr_5y_pct']}%"
+                    if m["earnings_cagr_5y_pct"] is not None
+                    else "N/D"
+                ),
+                "passed": bool(
+                    m["earnings_cagr_5y_pct"] is not None and m["earnings_cagr_5y_pct"] > 0
+                ),
+                "available": m["earnings_cagr_5y_pct"] is not None,
+            },
+        ]
+        evaluated = [c for c in checklist if c["available"]]
+        passed_count = sum(1 for c in evaluated if c["passed"])
+        ward_score = round((passed_count / len(evaluated)) * 100) if evaluated else 0
+        mgd = _evaluate_mgd(m, base["is_financial_sector"], base["is_utility_sector"])
 
     return {
         **base,
@@ -557,10 +685,83 @@ async def analyze_company(
 
 
 def _parse_br_float(raw: str) -> float | None:
-    s = raw.strip().replace(".", "").replace(",", ".")
+    s = raw.strip().replace("%", "").replace(".", "").replace(",", ".")
     try:
         return round(float(s), 4)
     except ValueError:
+        return None
+
+
+def _fetch_fii_table_sync() -> dict[str, dict[str, Any]]:
+    """Carrega P/VP, DY, Vacância, Liquidez e Segmento de todos os FIIs da B3 via Fundamentus (cache 1h)."""
+    global _fii_table_cache
+    now = time.time()
+    if _fii_table_cache and (now - _fii_table_cache[0]) < _FII_CACHE_TTL:
+        return _fii_table_cache[1]
+
+    resp = httpx.get(
+        FUNDAMENTUS_FII_URL,
+        follow_redirects=True,
+        timeout=15.0,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        },
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Fundamentus FII retornou HTTP {resp.status_code}")
+
+    text = resp.text
+    table: dict[str, dict[str, Any]] = {}
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", text, re.S):
+        tds = re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)
+        if len(tds) < 13:
+            continue
+        clean = [html.unescape(re.sub(r"<[^>]+>", "", c)).strip() for c in tds]
+        ticker = clean[0].upper()
+        if not re.match(r"^[A-Z]{4}11[A-Z]?$", ticker):
+            continue
+
+        segment = clean[1] or "FII / Fundo"
+        price = _parse_br_float(clean[2])
+        ffo_yield = _parse_br_float(clean[3])
+        dy_pct = _parse_br_float(clean[4])
+        p_vp = _parse_br_float(clean[5])
+        market_cap = _parse_br_float(clean[6])
+        daily_liq = _parse_br_float(clean[7])
+        props_raw = _parse_br_float(clean[8])
+        cap_rate = _parse_br_float(clean[11])
+        vacancy = _parse_br_float(clean[12])
+
+        vp_cota = round(price / p_vp, 2) if price and p_vp and p_vp > 0 else None
+        table[ticker] = {
+            "ticker": ticker,
+            "segment": segment,
+            "price": round(price, 2) if price is not None else None,
+            "ffo_yield_pct": round(ffo_yield, 2) if ffo_yield is not None else None,
+            "dy_pct": round(dy_pct, 2) if dy_pct is not None else None,
+            "p_vp": round(p_vp, 2) if p_vp is not None else None,
+            "vp_cota": vp_cota,
+            "market_cap": round(market_cap, 0) if market_cap is not None else None,
+            "daily_liquidity": round(daily_liq, 0) if daily_liq is not None else None,
+            "properties_count": int(props_raw) if props_raw is not None else None,
+            "cap_rate_pct": round(cap_rate, 2) if cap_rate is not None else None,
+            "vacancy_pct": round(vacancy, 2) if vacancy is not None else None,
+        }
+
+    if table:
+        _fii_table_cache = (now, table)
+    return table
+
+
+def _get_fii_info_sync(ticker: str) -> dict[str, Any] | None:
+    tk = ticker.strip().upper()
+    if not tk.endswith("11"):
+        return None
+    try:
+        table = _fetch_fii_table_sync()
+        return table.get(tk)
+    except Exception as exc:
+        logger.warning("fundamentus_fii_fetch_failed", ticker=tk, error=str(exc))
         return None
 
 
@@ -768,7 +969,114 @@ async def compute_quantitative_ranking(
     min_criteria: int = 4,
     extra_tickers: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Executa o Ranking Quantitativo (MGD, Fórmula Mágica ou Desconto Bazin/Graham)."""
+    """Executa o Ranking Quantitativo (MGD, Fórmula Mágica, Bazin/Graham ou FIIs P/VP + DY)."""
+    if strategy == "fii_ranking":
+        fii_table = await asyncio.to_thread(_fetch_fii_table_sync)
+        all_fiis = list(fii_table.values())
+
+        # Filtra FIIs líquidos e saudáveis (evita distorções de P/VP extremo ou amortizações pontuais)
+        pool: list[dict[str, Any]] = []
+        for f in all_fiis:
+            price = f.get("price")
+            p_vp = f.get("p_vp")
+            dy = f.get("dy_pct")
+            liq = f.get("daily_liquidity") or 0
+            if (
+                not price
+                or price <= 0
+                or not p_vp
+                or not (0.55 <= p_vp <= 1.15)
+                or dy is None
+                or not (6.0 <= dy <= 22.0)
+                or liq < 500_000
+            ):
+                continue
+
+            props = f.get("properties_count")
+            vac = f.get("vacancy_pct")
+            is_paper = props == 0
+            passed = sum(
+                [
+                    1 if 0.70 <= p_vp <= 1.02 else 0,
+                    1 if dy >= 9.0 else 0,
+                    1 if liq >= 1_000_000 else 0,
+                    1 if (is_paper or (vac is not None and vac <= 10.0)) else 0,
+                ]
+            )
+            grade = "OURO" if passed == 4 else ("BOA" if passed >= 3 else "EVITAR")
+            bazin_9 = round((price * (dy / 100.0)) / 0.09, 2) if dy > 0 else None
+
+            pool.append(
+                {
+                    "ticker": f["ticker"],
+                    "name": f"FII {f['segment']}",
+                    "sector": f["segment"],
+                    "is_fii": True,
+                    "is_financial_sector": False,
+                    "is_utility_sector": False,
+                    "price": price,
+                    "currency": "BRL",
+                    "ward_score": round((passed / 4) * 100),
+                    "mgd": {
+                        "passed_count": passed,
+                        "total": 4,
+                        "grade": grade,
+                    },
+                    "fii": {
+                        **f,
+                        "vp_upside_pct": _margin_of_safety(f.get("vp_cota"), price),
+                    },
+                    "multiples": {
+                        "dy_pct": dy,
+                        "pe": None,
+                        "pb": p_vp,
+                        "bvps": f.get("vp_cota"),
+                        "roe_pct": None,
+                        "roa_pct": None,
+                        "profit_margin_pct": None,
+                        "net_debt_ebitda": None,
+                        "earnings_cagr_5y_pct": None,
+                        "earnings_yield_pct": f.get("ffo_yield_pct"),
+                    },
+                    "models": {
+                        "bazin": {
+                            "fair_price": bazin_9,
+                            "margin_of_safety_pct": _margin_of_safety(bazin_9, price),
+                        },
+                        "graham": {"fair_price": None, "margin_of_safety_pct": None},
+                    },
+                }
+            )
+
+        r_pvp = _assign_ranks(pool, lambda x: x["multiples"].get("pb"), reverse=False)
+        r_dy = _assign_ranks(pool, lambda x: x["multiples"].get("dy_pct"), reverse=True)
+
+        ranked_fiis = []
+        for item in pool:
+            tk = item["ticker"]
+            score_sum = r_pvp[tk] + r_dy[tk]
+            ranked_fiis.append(
+                {
+                    **item,
+                    "ranking_score": score_sum,
+                    "ranking_breakdown": {"pvp_pos": r_pvp[tk], "dy_pos": r_dy[tk]},
+                }
+            )
+
+        ranked_fiis.sort(key=lambda x: (-x["mgd"]["passed_count"], x["ranking_score"]))
+        ranked_fiis = ranked_fiis[:50]
+        for idx, row in enumerate(ranked_fiis, start=1):
+            row["rank"] = idx
+
+        return {
+            "strategy": "fii_ranking",
+            "universe_total": len(all_fiis),
+            "matched_count": len(ranked_fiis),
+            "gold_count": sum(1 for r in ranked_fiis if r["mgd"]["grade"] == "OURO"),
+            "good_count": sum(1 for r in ranked_fiis if r["mgd"]["grade"] == "BOA"),
+            "items": ranked_fiis,
+        }
+
     universe = list(B3_SCREEN_UNIVERSE)
     if extra_tickers:
         for t in extra_tickers:

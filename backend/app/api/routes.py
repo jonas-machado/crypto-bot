@@ -667,11 +667,13 @@ async def execute_ml_training(
 
 @router.get("/valuation/ranking")
 async def get_valuation_ranking(
-    strategy: str = Query(default="mgd", pattern="^(mgd|magic_formula|graham_bazin)$"),
+    strategy: str = Query(
+        default="mgd", pattern="^(mgd|magic_formula|graham_bazin|fii_ranking)$"
+    ),
     include_financials: bool = Query(default=True),
     min_criteria: int = Query(default=4, ge=0, le=6),
 ) -> dict[str, Any]:
-    """Ranking quantitativo gratuito da B3: Método MGD, Fórmula Mágica e Bazin/Graham."""
+    """Ranking quantitativo gratuito da B3: Método MGD, Fórmula Mágica, Bazin/Graham e FIIs (P/VP + DY)."""
     try:
         return await compute_quantitative_ranking(
             strategy=strategy,
